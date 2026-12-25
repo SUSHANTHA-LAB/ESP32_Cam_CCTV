@@ -1,0 +1,224 @@
+#include <Arduino.h>
+#include "esp_camera.h"
+#include <WiFi.h>
+
+// ===========================
+// Select camera model in board_config.h
+// ===========================
+#include "board_config.h"
+
+// ===========================
+// Enter your WiFi credentials
+// ===========================
+const char *ssid = "**********";
+const char *password = "**********";
+
+// ===========================
+// Network configuration
+// The static IP is tried first. If the router does not accept it (wrong
+// subnet/gateway, address conflict, ...) the camera falls back to DHCP so
+// it still comes online; its address is then printed on the serial port.
+// Pick a static address outside the router's DHCP pool.
+// ===========================
+#define STATIC_IP_ADDR      192, 168, 1, 50
+#define STATIC_GATEWAY      192, 168, 1, 1
+#define STATIC_SUBNET       255, 255, 255, 0
+#define STATIC_DNS_PRIMARY  8, 8, 8, 8
+#define STATIC_DNS_SECONDARY 8, 8, 4, 4
+
+// 1 = fall back to DHCP when the static IP cannot connect, 0 = static only
+#define ENABLE_DHCP_FALLBACK 1
+
+IPAddress local_IP(STATIC_IP_ADDR);
+IPAddress gateway(STATIC_GATEWAY);
+IPAddress subnet(STATIC_SUBNET);
+IPAddress primaryDNS(STATIC_DNS_PRIMARY);
+IPAddress secondaryDNS(STATIC_DNS_SECONDARY);
+
+// Time allowed for one connection attempt
+const uint32_t WIFI_TIMEOUT_MS = 20000;
+// Reboot if neither static nor DHCP gets us online
+const uint32_t WIFI_REBOOT_MS = 60000;
+
+static bool waitForWiFi(uint32_t timeoutMs) {
+  uint32_t start = millis();
+  while (WiFi.status() != WL_CONNECTED) {
+    if (millis() - start > timeoutMs) return false;
+    delay(500);
+    Serial.print(".");
+  }
+  Serial.println();
+  return true;
+}
+
+// Returns true when online. Sets usingStaticIp to tell which mode succeeded.
+static bool usingStaticIp = false;
+static bool connectWiFi() {
+  WiFi.mode(WIFI_STA);
+  WiFi.disconnect(true);
+  delay(100);
+
+  // --- 1. static IP (config must be applied BEFORE begin) ---
+  Serial.print("WiFi connecting (static IP ");
+  Serial.print(local_IP);
+  Serial.print(")");
+  bool cfgOk = WiFi.config(local_IP, gateway, subnet, primaryDNS, secondaryDNS);
+  if (!cfgOk) Serial.print(" [config rejected]");
+  if (cfgOk) {
+    WiFi.begin(ssid, password);
+    WiFi.setSleep(false);
+    if (waitForWiFi(WIFI_TIMEOUT_MS)) {
+      usingStaticIp = true;
+      return true;
+    }
+  }
+  Serial.println();
+  Serial.println("Static IP failed");
+
+#if !ENABLE_DHCP_FALLBACK
+  return false;
+#endif
+
+  // --- 2. DHCP fallback ---
+  Serial.print("Falling back to DHCP");
+  WiFi.disconnect(true);
+  delay(100);
+  // all-zero config switches the station back to DHCP
+  WiFi.config(IPAddress(0, 0, 0, 0), IPAddress(0, 0, 0, 0), IPAddress(0, 0, 0, 0));
+  WiFi.begin(ssid, password);
+  WiFi.setSleep(false);
+  if (waitForWiFi(WIFI_TIMEOUT_MS)) {
+    usingStaticIp = false;
+    return true;
+  }
+  Serial.println();
+  Serial.println("DHCP failed too");
+  return false;
+}
+
+static void connectWiFiOrReboot() {
+  uint32_t start = millis();
+  while (!connectWiFi()) {
+    if (millis() - start > WIFI_REBOOT_MS) {
+      Serial.println("No network, restarting");
+      ESP.restart();
+    }
+  }
+  Serial.print("WiFi connected, mode: ");
+  Serial.print(usingStaticIp ? "STATIC" : "DHCP (fallback)");
+  Serial.print(", IP: ");
+  Serial.println(WiFi.localIP());
+}
+
+void startCameraServer();
+void setupLedFlash();
+
+void setup() {
+  Serial.begin(115200);
+  Serial.setDebugOutput(true);
+  Serial.println();
+
+  camera_config_t config;
+  config.ledc_channel = LEDC_CHANNEL_0;
+  config.ledc_timer = LEDC_TIMER_0;
+  config.pin_d0 = Y2_GPIO_NUM;
+  config.pin_d1 = Y3_GPIO_NUM;
+  config.pin_d2 = Y4_GPIO_NUM;
+  config.pin_d3 = Y5_GPIO_NUM;
+  config.pin_d4 = Y6_GPIO_NUM;
+  config.pin_d5 = Y7_GPIO_NUM;
+  config.pin_d6 = Y8_GPIO_NUM;
+  config.pin_d7 = Y9_GPIO_NUM;
+  config.pin_xclk = XCLK_GPIO_NUM;
+  config.pin_pclk = PCLK_GPIO_NUM;
+  config.pin_vsync = VSYNC_GPIO_NUM;
+  config.pin_href = HREF_GPIO_NUM;
+  config.pin_sccb_sda = SIOD_GPIO_NUM;
+  config.pin_sccb_scl = SIOC_GPIO_NUM;
+  config.pin_pwdn = PWDN_GPIO_NUM;
+  config.pin_reset = RESET_GPIO_NUM;
+  config.xclk_freq_hz = 20000000;
+  config.frame_size = FRAMESIZE_UXGA;
+  config.pixel_format = PIXFORMAT_JPEG;  // for streaming
+  //config.pixel_format = PIXFORMAT_RGB565; // for face detection/recognition
+  config.grab_mode = CAMERA_GRAB_WHEN_EMPTY;
+  config.fb_location = CAMERA_FB_IN_PSRAM;
+  config.jpeg_quality = 12;
+  config.fb_count = 1;
+
+  // if PSRAM IC present, init with UXGA resolution and higher JPEG quality
+  //                      for larger pre-allocated frame buffer.
+  if (config.pixel_format == PIXFORMAT_JPEG) {
+    if (psramFound()) {
+      config.jpeg_quality = 10;
+      config.fb_count = 2;
+      config.grab_mode = CAMERA_GRAB_LATEST;
+    } else {
+      // Limit the frame size when PSRAM is not available
+      config.frame_size = FRAMESIZE_SVGA;
+      config.fb_location = CAMERA_FB_IN_DRAM;
+    }
+  } else {
+    // Best option for face detection/recognition
+    config.frame_size = FRAMESIZE_240X240;
+#if CONFIG_IDF_TARGET_ESP32S3
+    config.fb_count = 2;
+#endif
+  }
+
+#if defined(CAMERA_MODEL_ESP_EYE)
+  pinMode(13, INPUT_PULLUP);
+  pinMode(14, INPUT_PULLUP);
+#endif
+
+  // camera init
+  esp_err_t err = esp_camera_init(&config);
+  if (err != ESP_OK) {
+    Serial.printf("Camera init failed with error 0x%x", err);
+    return;
+  }
+
+  sensor_t *s = esp_camera_sensor_get();
+  // initial sensors are flipped vertically and colors are a bit saturated
+  if (s->id.PID == OV3660_PID) {
+    s->set_vflip(s, 1);        // flip it back
+    s->set_brightness(s, 1);   // up the brightness just a bit
+    s->set_saturation(s, -2);  // lower the saturation
+  }
+  // drop down frame size for higher initial frame rate
+  if (config.pixel_format == PIXFORMAT_JPEG) {
+    s->set_framesize(s, FRAMESIZE_QVGA);
+  }
+
+#if defined(CAMERA_MODEL_M5STACK_WIDE) || defined(CAMERA_MODEL_M5STACK_ESP32CAM)
+  s->set_vflip(s, 1);
+  s->set_hmirror(s, 1);
+#endif
+
+#if defined(CAMERA_MODEL_ESP32S3_EYE)
+  s->set_vflip(s, 1);
+#endif
+
+// Setup LED FLash if LED pin is defined in camera_pins.h
+#if defined(LED_GPIO_NUM)
+  setupLedFlash();
+#endif
+
+  connectWiFiOrReboot();
+
+  startCameraServer();
+
+  Serial.print("Camera Ready! Use 'http://");
+  Serial.print(WiFi.localIP());
+  Serial.println("' to connect");
+}
+
+void loop() {
+  // The web server runs in its own task; here we only watch the WiFi link.
+  // For 24/7 CCTV use, a lost link must recover on its own.
+  if (WiFi.status() != WL_CONNECTED) {
+    Serial.println("WiFi lost, reconnecting (static first, DHCP fallback)");
+    connectWiFiOrReboot();
+  }
+  delay(10000);
+}
